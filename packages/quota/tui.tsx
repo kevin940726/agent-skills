@@ -1,18 +1,18 @@
 /** @jsxImportSource @opentui/solid */
 import { For, Show, onCleanup } from "solid-js"
 import {
-  DEFAULT_POLL_MS,
   REQUEST_TIMEOUT_MS,
-  TOKEN_ENV,
   WINDOWS,
   bar,
   emptySnapshot,
-  fetchUsage,
   resolveToken,
   until,
   type UsageSnapshot,
   type Window,
-} from "./status"
+} from "./status.ts"
+import { normalizeConfig } from "./config.ts"
+import { PROVIDERS, type QuotaProvider } from "./providers/index.ts"
+
 
 /**
  * Widest label in WINDOWS. Padding every label to it keeps the bar and
@@ -26,7 +26,7 @@ const LABEL_WIDTH = Math.max(...WINDOWS.map((window) => window.label.length))
  * Bar cells. 10 puts a full row at 29 columns: LABEL_WIDTH (7) + 10 + the
  * space and percentage group (5) + COUNTDOWN_WIDTH (7). Every cell is 10%, so
  * the exact percentage beside it is what you actually read; the bar is there to
- * make the three rows scannable as a column, not to be measured off.
+ * make the rows scannable as a column, not to be measured off.
  */
 const BAR_WIDTH = 10
 
@@ -43,12 +43,12 @@ const BAR_WIDTH = 10
 const PERCENT_WIDTH = 3
 
 /**
- * What the plugin holds, which is not the same as what the API reports.
+ * What the plugin holds, which is not the same as what a provider reports.
  *
  * Expansion is a display choice, so it lives here rather than on
- * UsageSnapshot. Putting it there made normalizeUsage and emptySnapshot invent a
- * value neither of them has an opinion about, at eight call sites that only
- * wanted a state and a detail string.
+ * UsageSnapshot. Putting it there made every adapter and emptySnapshot invent a
+ * value none of them has an opinion about, at call sites that only wanted a
+ * state and a detail string.
  *
  * It is `expanded` and not `visible` because the header row is on screen either
  * way. The arrow is the only way back, so a state that removed the arrow could
@@ -63,12 +63,12 @@ const PERCENT_WIDTH = 3
  *
  * A store write does re-render, because that is what makes the host re-invoke
  * the slot's render function, which re-reads this field live. Same mechanism as
- * the usage numbers updating, and the only reactive path available here. The
+ * the quota numbers updating, and the only reactive path available here. The
  * arrow glyph is derived from this field inside the render function for the
  * same reason: it has to be recomputed on the re-render, not tracked.
  */
 type PluginStore = {
-  snapshot: UsageSnapshot
+  snapshots: Record<string, UsageSnapshot>
   expanded: boolean
 }
 
@@ -93,18 +93,17 @@ function CommandRoot(props: { context: any; run: () => Promise<void> | void }) {
     priority: 10,
     commands: [
       {
-        id: "go-usage.toggle",
-        title: "Collapse or expand OpenCode Go Usage in the sidebar",
-        group: "Go usage",
+        id: "quota.toggle",
+        title: "Collapse or expand Quota in the sidebar",
+        group: "Quota",
         bind: "ctrl+g",
         palette: true,
-        slash: { name: "usage", aliases: ["go-usage"], arguments: false },
         enabled: () => true,
         suggested: true,
         run: props.run,
       },
     ],
-    bindings: ["go-usage.toggle"],
+    bindings: ["quota.toggle"],
   }))
   onCleanup(() => {
     if (typeof dispose === "function") dispose()
@@ -120,33 +119,74 @@ function CommandRoot(props: { context: any; run: () => Promise<void> | void }) {
  * dependency that cannot satisfy both.
  */
 export default {
-  id: "go-usage",
+  id: "quota",
   setup(context: any) {
-    console.log(`[go-usage] setup; location=${context.location?.directory ?? "-"}`)
-    const [store, setStore] = context.storage.memory("goUsage", {
-      initial: {
-        snapshot: emptySnapshot({ detail: `connecting to OpenCode Go` }),
-        expanded: true,
-      } as PluginStore,
+    console.log(`[quota] setup; location=${context.location?.directory ?? "-"}`)
+    const config = normalizeConfig(context.options)
+    const enabledProviders = PROVIDERS.filter((provider) => config.providers[provider.id].enabled)
+
+    const initialSnapshots: Record<string, UsageSnapshot> = {}
+    for (const provider of PROVIDERS) {
+      initialSnapshots[provider.id] = emptySnapshot({
+        state: "loading",
+        detail: `connecting to ${provider.label}`,
+      })
+    }
+
+    const [store, setStore] = context.storage.memory("quota", {
+      initial: { snapshots: initialSnapshots, expanded: true } as PluginStore,
+    })
+
+    // Memory storage survives plugin reloads. A store created by an earlier
+    // build may predate a provider, so seed any missing snapshot instead of
+    // treating it as unconfigured later.
+    setStore((draft) => {
+      if (!draft.snapshots) draft.snapshots = {}
+      for (const provider of PROVIDERS) {
+        if (!draft.snapshots[provider.id]) {
+          draft.snapshots[provider.id] = emptySnapshot({
+            state: "loading",
+            detail: `connecting to ${provider.label}`,
+          })
+        }
+      }
     })
 
     let timer: ReturnType<typeof setInterval> | undefined
-    let inFlight: AbortController | undefined
+    let cycle: AbortController | undefined
 
-    const apply = (next: UsageSnapshot) => {
-      // Diagnostic only, and only useful when stdout is attached. These lines do
-      // NOT reach ~/.local/share/opencode/log/opencode.log: no [go-usage] line has
-      // ever appeared there, under role=cli or otherwise. The state is also always
-      // on screen in the sidebar, which is the better surface.
-      console.log(`[go-usage] state=${next.state} windows=${next.windows.length} detail=${next.detail ?? "-"}`)
-      // Field-by-field, not a wholesale reassign of draft.snapshot. Both reach
-      // the slots; mutation is kept because it is the form already proven to
-      // drive the sidebar in the running client.
+    /**
+     * Providers whose credential check failed in a way only the user can fix.
+     * They are skipped on the timer and refreshed on expand, so a rejected key
+     * does not get polled forever while a working provider keeps updating.
+     */
+    const paused = new Set<string>()
+
+    const apply = (provider: QuotaProvider, next: UsageSnapshot) => {
+      // Diagnostic only, and only useful when stdout is attached. The state is
+      // also always on screen in the sidebar, which is the better surface.
+      console.log(
+        `[quota] ${provider.id} state=${next.state} windows=${next.windows.length} detail=${next.detail ?? "-"}`,
+      )
+      // Field-by-field, not a wholesale reassign. Both reach the slots;
+      // mutation is kept because it is the form already proven to drive the
+      // sidebar in the running client.
       setStore((draft) => {
-        draft.snapshot.state = next.state
-        draft.snapshot.windows = next.windows
-        draft.snapshot.fetchedAt = next.fetchedAt
-        draft.snapshot.detail = next.detail
+        if (!draft.snapshots) draft.snapshots = {}
+        const current = draft.snapshots[provider.id]
+        if (!current) {
+          draft.snapshots[provider.id] = {
+            state: next.state,
+            windows: next.windows,
+            fetchedAt: next.fetchedAt,
+            detail: next.detail,
+          }
+          return
+        }
+        current.state = next.state
+        current.windows = next.windows
+        current.fetchedAt = next.fetchedAt
+        current.detail = next.detail
       })
     }
 
@@ -157,76 +197,85 @@ export default {
 
     const startPolling = () => {
       if (timer) return
-      timer = setInterval(() => void refresh(), DEFAULT_POLL_MS)
+      timer = setInterval(() => void refresh(), config.pollMs)
     }
 
-    async function refresh() {
-      inFlight?.abort()
-      const controller = new AbortController()
-      inFlight = controller
-      const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
+    async function refreshProvider(provider: QuotaProvider, signal: AbortSignal) {
       try {
         let token: string | null
         try {
-          token = await resolveToken(() => context.client.credential.list())
+          token = await resolveToken(provider.credentials, () => context.client.credential.list({}))
         } catch {
           // The credential store could not be read at all. That is not the same
           // as no credential existing, and answering it with /connect advice is
           // what points users at re-authenticating a working login. Keep polling
-          // so the panel recovers on its own rather than freezing until /usage.
+          // so the panel recovers on its own rather than freezing until the
+          // next manual refresh.
           apply(
+            provider,
             emptySnapshot({
               state: "retryable",
               fetchedAt: Date.now(),
               detail: "could not read the credential from OpenCode",
             }),
           )
-          startPolling()
+          paused.delete(provider.id)
           return
         }
         if (!token) {
           apply(
+            provider,
             emptySnapshot({
-              detail: `no credential found. Run /connect and pick OpenCode Go, or set ${TOKEN_ENV}`,
+              state: "unconfigured",
+              detail: `no credential found. ${provider.setupHint}`,
             }),
           )
-          stopPolling()
+          paused.add(provider.id)
           return
         }
-        const next = await fetchUsage(token, controller.signal)
-        apply(next)
+        const next = await provider.read(token, signal)
+        apply(provider, next)
         // A rejected credential or a missing subscription will not fix itself,
         // so stop asking instead of polling a dead endpoint every cycle. A
-        // manual /usage re-checks and resumes if that situation changed.
+        // manual expand re-checks and resumes if that situation changed.
         if (next.state === "unauthenticated" || next.state === "notSubscribed" || next.state === "unconfigured") {
-          stopPolling()
+          paused.add(provider.id)
           return
         }
-        startPolling()
+        paused.delete(provider.id)
       } catch {
-        if (!controller.signal.aborted) {
-          apply(emptySnapshot({ state: "retryable", fetchedAt: Date.now(), detail: "refresh failed" }))
+        if (!signal.aborted) {
+          apply(provider, emptySnapshot({ state: "retryable", fetchedAt: Date.now(), detail: "refresh failed" }))
         }
+        paused.delete(provider.id)
+      }
+    }
+
+    async function refresh(force = false) {
+      cycle?.abort()
+      const controller = new AbortController()
+      cycle = controller
+      const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
+      try {
+        const active = enabledProviders.filter((provider) => force || !paused.has(provider.id))
+        await Promise.all(active.map((provider) => refreshProvider(provider, controller.signal)))
+        if (enabledProviders.some((provider) => !paused.has(provider.id))) startPolling()
+        else stopPolling()
       } finally {
         clearTimeout(timeout)
-        if (inFlight === controller) inFlight = undefined
+        if (cycle === controller) cycle = undefined
       }
     }
 
     /**
-     * `/usage`, bound to ctrl+g, and the click handler on the header row.
-     * Expands or collapses this plugin's own sidebar block; see PluginStore for
-     * why that is a store field rather than a signal.
+     * Ctrl+G and the click handler on the header row. Expands or collapses this
+     * plugin's own sidebar block; see PluginStore for why that is a store field
+     * rather than a signal.
      *
      * It is a toggle and not a view. The sidebar already shows every window with
-     * its percentage and reset countdown at all times, so the dialog this
-     * replaced only interrupted to restate what was on screen permanently, and a
-     * silent refresh is indistinguishable from a dead key.
-     *
-     * Only this plugin's output is toggled, not the host sidebar. The published
-     * @opencode-ai/plugin typings expose no sidebar command and are out of sync
-     * with the running host in other ways, so guessing a command name is not
-     * worth it.
+     * its percentage and reset countdown at all times, so a dialog would only
+     * interrupt to restate what is on screen permanently, and a silent refresh
+     * is indistinguishable from a dead key.
      *
      * Expanding also re-checks, which is what resumes polling after it stopped on
      * a rejected credential or a missing subscription. Collapsing does not, since
@@ -239,43 +288,74 @@ export default {
       setStore((draft) => {
         draft.expanded = next
       })
-      if (next) void refresh()
+      if (next) void refresh(true)
     }
 
-    const monthlySummary = () => {
-      const current = store.snapshot
-      if (current.state !== "ok") return null
-      const monthly = current.windows.find((w) => w.key === "monthly")
-      if (!monthly) return null
-      return `Go ${monthly.percentUsed}% used`
+    const snapshotOf = (provider: QuotaProvider) =>
+      store.snapshots[provider.id] ??
+      emptySnapshot({ state: "loading", detail: `connecting to ${provider.label}` })
+
+    const hottest = (snapshot: UsageSnapshot): Window | undefined => {
+      let peak = snapshot.windows[0]
+      for (const window of snapshot.windows) {
+        if (!peak || window.percentUsed > peak.percentUsed) peak = window
+      }
+      return peak
     }
+
+    const visibleProviders = () =>
+      enabledProviders.filter((provider) => snapshotOf(provider).state !== "unconfigured")
 
     /**
      * One-line summary shown beside the header while collapsed, in the same
      * role as the MCP block's "(2 active, 1 error)". The hottest window is the
      * one that decides when you get blocked, so it is the only number that
-     * matters at a glance: ` (Weekly 87%)`. Full label rather than a
-     * single-letter key, because `R/W/M` saves four columns and costs a legend
-     * nobody will remember.
+     * matters at a glance: ` (Weekly 87%)`. With two providers the short label
+     * is prefixed, so the number is not ambiguous.
      *
      * Non-ok states get a short token instead of the diagnostic line, which is
      * a sentence and never fits in a header. The full text stays one click
      * away behind the expand.
      */
     const collapsedSummary = () => {
-      const current = store.snapshot
-      if (current.state !== "ok") {
-        if (current.state === "unconfigured") return " (setup needed)"
-        if (current.state === "unauthenticated") return " (auth failed)"
-        if (current.state === "notSubscribed") return " (no subscription)"
+      if (enabledProviders.length === 0) return " (disabled)"
+      const states = enabledProviders.map((provider) => snapshotOf(provider).state)
+      const ok = enabledProviders.filter((provider) => snapshotOf(provider).state === "ok")
+      if (ok.length === 0) {
+        if (states.includes("loading")) return " (checking...)"
+        if (states.length > 0 && states.every((state) => state === "unconfigured")) return " (setup needed)"
+        if (states.includes("unauthenticated")) return " (auth failed)"
+        if (states.includes("notSubscribed")) return " (no subscription)"
         return " (error)"
       }
-      let peak = current.windows[0]
-      for (const window of current.windows) {
-        if (!peak || window.percentUsed > peak.percentUsed) peak = window
+      let peak: Window | undefined
+      let peakProvider: QuotaProvider | undefined
+      for (const provider of ok) {
+        const candidate = hottest(snapshotOf(provider))
+        if (candidate && (!peak || candidate.percentUsed > peak.percentUsed)) {
+          peak = candidate
+          peakProvider = provider
+        }
       }
       if (!peak) return null
-      return ` (${peak.label} ${peak.percentUsed}%)`
+      const prefix = enabledProviders.length > 1 && peakProvider ? `${peakProvider.shortLabel} ` : ""
+      return ` (${prefix}${peak.label} ${peak.percentUsed}%)`
+    }
+
+    /**
+     * One footer entry per provider, each showing that provider's hottest
+     * window. The footer is a second place the same numbers appear, so it
+     * follows the sidebar's expansion and hides while collapsed.
+     */
+    const footerSummary = () => {
+      const parts: string[] = []
+      for (const provider of enabledProviders) {
+        const snapshot = snapshotOf(provider)
+        if (snapshot.state !== "ok") continue
+        const peak = hottest(snapshot)
+        if (peak) parts.push(`${provider.shortLabel} ${peak.percentUsed}%`)
+      }
+      return parts.length > 0 ? parts.join(" · ") : null
     }
 
     /**
@@ -300,12 +380,7 @@ export default {
      * the rounding the same on every row.
      */
     const windowRow = (window: Window) => (
-      <box
-        flexDirection="row"
-        width="100%"
-        justifyContent="space-between"
-        alignItems="center"
-      >
+      <box flexDirection="row" width="100%" justifyContent="space-between" alignItems="center">
         <text fg={context.theme.text.base}>{window.label.padEnd(LABEL_WIDTH)}</text>
         <text fg={context.theme.text.base}>
           {`${bar(window.percentUsed, BAR_WIDTH)} ${String(window.percentUsed).padStart(PERCENT_WIDTH)}%`}
@@ -314,9 +389,36 @@ export default {
       </box>
     )
 
-    const diagnostic = () => {
-      const current = store.snapshot
-      return current.detail ?? current.state
+    const providerBlock = (provider: QuotaProvider) => {
+      const snapshot = snapshotOf(provider)
+      return (
+        <box flexDirection="column">
+          {enabledProviders.length > 1 && (
+            <text fg={context.theme.text.muted}>{provider.label}</text>
+          )}
+          <Show
+            when={snapshot.state === "ok"}
+            fallback={<text fg={context.theme.text.muted}>{snapshot.detail ?? snapshot.state}</text>}
+          >
+            <For each={snapshot.windows}>{(window) => windowRow(window)}</For>
+          </Show>
+        </box>
+      )
+    }
+
+    const providerBody = () => {
+      const visible = visibleProviders()
+      if (enabledProviders.length === 0) {
+        return <text fg={context.theme.text.muted}>No quota providers enabled.</text>
+      }
+      if (visible.length === 0) {
+        return <text fg={context.theme.text.muted}>Quota: no credentials found. Run /connect.</text>
+      }
+      return (
+        <box flexDirection="column">
+          <For each={visible}>{(provider) => providerBlock(provider)}</For>
+        </box>
+      )
     }
 
     /**
@@ -325,13 +427,9 @@ export default {
      *
      * `onMouseDown` rather than `onClick`, and the whole row rather than just
      * the glyph, because that is exactly what the host's own collapsible
-     * sidebar sections do. OpenCode's MCP block in
-     * packages/tui/src/feature-plugins/sidebar/mcp.tsx puts `onMouseDown` on a
+     * sidebar sections do. OpenCode's MCP block puts `onMouseDown` on a
      * `<box flexDirection="row" gap={1}>` wrapping a `▼`/`▶` text and a bold
-     * label (`<text><b>MCP</b>…</text>`). One column of arrow is not a hit
-     * target; the row is. Following the host here also means the plugin picks
-     * up the same mouse plumbing the host already enables, rather than a second
-     * mechanism that could disagree.
+     * label. One column of arrow is not a hit target; the row is.
      *
      * A press toggles. There is no "only if the press and release land here"
      * check, because the host does not do that either, and a drag that starts on
@@ -351,7 +449,7 @@ export default {
         <box flexDirection="row" gap={1} onMouseDown={toggleExpanded}>
           <text fg={context.theme.text.base}>{store.expanded ? "▼" : "▶"}</text>
           <text fg={context.theme.text.base}>
-            <b>OpenCode Go Usage</b>
+            <b>Quota</b>
             <span style={{ fg: context.theme.text.muted }}>{suffix}</span>
           </text>
         </box>
@@ -372,55 +470,42 @@ export default {
         // The header survives the collapse deliberately. It carries the arrow,
         // and the arrow is the only way back, so a header that collapsed along
         // with its body would leave no click target and force the user onto the
-        // keyboard. The same reason the host's MCP block keeps its label on
-        // screen while the server list below it is collapsed.
-        //
-        // A collapsed block is not an empty one: the header line is always
-        // there, and on failure the diagnostic line is still reachable by
-        // expanding. A block that rendered nothing at all would be
-        // indistinguishable from a broken one.
+        // keyboard. A collapsed block is not an empty one: the header line is
+        // always there, and on failure the diagnostic line is still reachable
+        // by expanding.
         render: () => (
           <box flexDirection="column">
             {headerRow()}
-            {store.expanded && (
-              <Show
-                when={store.snapshot.state === "ok"}
-                fallback={<text fg={context.theme.text.muted}>{diagnostic()}</text>}
-              >
-                <For each={store.snapshot.windows}>
-                  {(window) => windowRow(window)}
-                </For>
-              </Show>
-            )}
+            {store.expanded && providerBody()}
           </box>
         ),
       }),
-      context.ui.slot({
-        append: "home.footer.status",
-        // Same expression form and the same reason: this slot's root is itself
-        // the conditional, so there is no enclosing <box> to absorb the throw.
-        // `summary` is read once, since the guard and the child would otherwise
-        // each call monthlySummary().
-        //
-        // The footer follows the sidebar's expansion. It is a second place the
-        // same three numbers appear, so leaving it up while the sidebar is
-        // collapsed would mean "collapse" does not actually collapse.
-        render: () => {
-          const summary = store.expanded ? monthlySummary() : null
-          return <box>{summary && <text fg={context.theme.text.muted}>{summary}</text>}</box>
-        },
-      }),
+      ...(config.footer
+        ? [
+            context.ui.slot({
+              append: "home.footer.status",
+              // Same expression form and the same reason: this slot's root is
+              // itself the conditional, so there is no enclosing <box> to absorb
+              // the throw. `summary` is read once, since the guard and the child
+              // would otherwise each call footerSummary().
+              render: () => {
+                const summary = footerSummary()
+                return <box>{summary && <text fg={context.theme.text.muted}>{summary}</text>}</box>
+              },
+            }),
+          ]
+        : []),
       context.ui.slot({
         append: "app",
         render: () => <CommandRoot context={context} run={toggleExpanded} />,
       }),
     ]
 
-    void refresh()
+    void refresh(true)
 
     return () => {
       stopPolling()
-      inFlight?.abort()
+      cycle?.abort()
       for (const dispose of disposables) {
         if (typeof dispose === "function") dispose()
       }

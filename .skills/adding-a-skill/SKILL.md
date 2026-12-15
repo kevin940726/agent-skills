@@ -107,7 +107,7 @@ drift from the manifest.
 ## Renaming or removing a skill
 
 - **Rename**: add under the new name, leave a note in README, update any
-  cross-references in `skills/` and `conventions/`.
+  cross-references in `skills/`.
 - **Remove a third-party skill**: delete its entry from `skills-lock.json`,
   update README counts and source lines, and tell consumers to run
   `npx skills rm <name> -g`.

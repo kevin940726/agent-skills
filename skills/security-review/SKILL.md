@@ -40,11 +40,11 @@ Column rules:
 - **Severity:** High (exploitable now, data or secret exposure), Med (needs a condition), Low (hardening).
 - **Location:** exact file and line so the fix is one jump away.
 - **Fix:** the concrete change, not "improve security".
-- **Source:** a real, clickable reference (OWASP, CWE, a CVE page, or a `web-first` search result).
+- **Source:** a real, clickable reference (OWASP, CWE, a CVE page, or a current web search result).
 
-## Use web-first for current truth
+## Verify current advisories
 For CVEs, dependency risk, and "is this still the right control" questions, confirm
-exploitability against this month's advisories via `web-first` and cite the advisory or
+exploitability against this month's advisories via a web search and cite the advisory or
 release note in the Source column.
 
 ## Gate the merge

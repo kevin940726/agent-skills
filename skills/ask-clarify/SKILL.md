@@ -8,8 +8,7 @@ license: MIT
 # Clarify before acting
 
 Load this skill when a task could go more than one way, the user's intent is unclear, or
-the action is multi-step or irreversible. The global memory rule "Clarify before acting"
-is always on; this skill is the how-to.
+the action is multi-step or irreversible.
 
 ## When to clarify
 - Ambiguous or under-specified requests.

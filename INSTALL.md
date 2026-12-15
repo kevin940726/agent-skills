@@ -80,41 +80,14 @@ npx skills add owner/repo#<tag> --skill <name> -g
    - `git commit`.
    - Consumer: `npx skills add kevin940726/agent-skills` or update script.
 
-4. Refresh conventions
-   - Read `conventions/AGENTS.md`.
-   - For each rule, check your global memory file.
-   - Append the missing rules as one line pointing to each skill.
-   - Show the diff and write only after approval.
-
-5. Orphaned (removed) upstream skill
+4. Orphaned (removed) upstream skill
    - Leave it as `skills/<name>/` with README provenance `orphaned`.
    - To remove globally: `npx skills rm <name> -g`.
    - Do not expect upstream updates.
 
-## Merge the conventions (always-on rules)
-
-Skills load on demand; rules do not. Apply `conventions/AGENTS.md` manually.
-
-For each rule, check your global memory file for a rule with the same behavior
-(match on intent, not wording). Append missing rules as one line each pointing
-at its skill. Show the diff and write only after approval:
-
-- Clarify before acting (`ask-clarify`)
-- File search via fff MCP (`fff`)
-- Prose without AI slop (`no-ai-slop`)
-- Comments only for non-obvious why (`no-comments`)
-- Web-first prior art (`web-first`)
-- Security gate on merges (`security-review`)
-
-File locations: opencode `~/.config/opencode/AGENTS.md`,
-Claude Code `~/.claude/CLAUDE.md`, Codex `~/.codex/AGENTS.md`,
-Gemini `~/.gemini/GEMINI.md`.
-
-Repeat after pulling a convention update or on a new machine or client.
-
 ## Maintainers vs consumers
 
-- Maintainers edit `skills/` or `conventions/` and commit. Nothing is pinned globally.
+- Maintainers edit `skills/` and commit. Nothing is pinned globally.
 - Consumers add local skills with `npx skills add kevin940726/agent-skills`.
 - Global updates (always floating) affect all consumers at the next update.
 - `experimental_install` and project scope are intentionally unsupported.

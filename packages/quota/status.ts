@@ -1,39 +1,16 @@
 /**
- * OpenCode Go usage: credential resolution, fetch, and parse.
+ * Shared quota types, credential resolution, and display formatting.
  *
- * Design notes
- *
- * The endpoint is `https://opencode.ai/zen/go/v1/usage`, part of the same
- * documented surface as the Go inference routes. It reports a percentage per
- * window, so there is no currency math here at all.
- *
- * Credentials come from OpenCode's own store first, through the client the host
- * hands the plugin (`credential.list`, the `GET /api/credential` route), so the
- * plugin never asks the user to create and manage a separate Console
- * service-account key. That route is the one surface that survives OpenCode 2's
- * storage change: OpenCode 2 keeps credentials in its own store and no longer
- * maintains OpenCode 1's `auth.json`, which is what the file fallback below is
- * left reading. An explicit environment variable still wins over both.
- *
- * Nothing here imports OpenCode, so this file stays testable on its own and
- * survives a change of client.
+ * Provider specifics live in providers/*. Nothing here imports OpenCode, so the
+ * module stays testable on its own and survives a change of client.
  */
 
 import { readFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { join } from "node:path"
 
-export const USAGE_URL = "https://opencode.ai/zen/go/v1/usage"
-export const TOKEN_ENV = "OPENCODE_API_KEY"
 export const DEFAULT_POLL_MS = 5 * 60_000
 export const REQUEST_TIMEOUT_MS = 10_000
-
-/**
- * Integration ids OpenCode may have stored the Go credential under.
- * `opencode-go` is what `/connect` uses; `opencode` is the legacy alias.
- * Ordered by priority: the first id that yields a usable key wins.
- */
-const AUTH_KEYS = ["opencode-go", "opencode"] as const
 
 export type WindowKey = "rolling" | "weekly" | "monthly"
 
@@ -52,9 +29,11 @@ export type Window = {
 }
 
 export type UsageState =
+  /** First check is still running. */
+  | "loading"
   /** Parsed successfully. */
   | "ok"
-  /** Authenticated, but this workspace has no Go subscription. */
+  /** Authenticated, but this workspace has no quota subscription. */
   | "notSubscribed"
   /** 401: the stored credential is missing, stale, or rejected. */
   | "unauthenticated"
@@ -76,6 +55,15 @@ export function emptySnapshot(overrides: Partial<UsageSnapshot> = {}): UsageSnap
   return { state: "unconfigured", windows: [], fetchedAt: null, detail: null, ...overrides }
 }
 
+export type CredentialSpec = {
+  /** Environment variables checked in order, before the store. */
+  envNames: readonly string[]
+  /** OpenCode integration ids, in priority order. */
+  integrationIds: readonly string[]
+  /** Whether OpenCode 1's auth.json is still worth reading. */
+  readAuthFile: boolean
+}
+
 /** Candidate auth.json locations, most likely first. */
 export function authPaths(): string[] {
   const home = homedir()
@@ -91,7 +79,7 @@ export function authPaths(): string[] {
 }
 
 /**
- * Pull the Go API key out of OpenCode 1's already-parsed `auth.json`.
+ * Pull a provider key out of OpenCode 1's already-parsed `auth.json`.
  *
  * Superseded by {@link tokenFromCredentials} for anything on OpenCode 2, which
  * stopped maintaining this file. Kept because the read is free and it is the only
@@ -100,9 +88,9 @@ export function authPaths(): string[] {
  * Accepts both credential type spellings: OpenCode 1 wrote `"api"`, OpenCode 2
  * writes `"key"`.
  */
-export function tokenFromAuth(auth: unknown): string | null {
+export function tokenFromAuth(auth: unknown, integrationIds: readonly string[]): string | null {
   if (!isRecord(auth)) return null
-  for (const id of AUTH_KEYS) {
+  for (const id of integrationIds) {
     const entry = auth[id]
     if (!isRecord(entry)) continue
     const { type, key: value } = entry
@@ -113,7 +101,7 @@ export function tokenFromAuth(auth: unknown): string | null {
 }
 
 /**
- * Pull the Go API key out of the credential list behind `GET /api/credential`.
+ * Pull a provider key out of the credential list behind `GET /api/credential`.
  *
  * This is the supported read, and the one that fixes the failure the file read
  * caused: OpenCode 2 keeps credentials in its own store, so `auth.json` holds a
@@ -121,19 +109,19 @@ export function tokenFromAuth(auth: unknown): string | null {
  * discriminated union, so only `type: "key"` carries a bearer token; an `oauth`
  * or `external` entry is skipped.
  *
- * A credential the server marks inactive is skipped, and `opencode-go` is tried
- * before the legacy `opencode` id, so a workspace holding both resolves the way
- * the host would. A missing `active` field counts as active: the server always
+ * A credential the server marks inactive is skipped, and ids are tried in the
+ * order the provider declares, so a workspace holding both resolves the way the
+ * host would. A missing `active` field counts as active: the server always
  * sends it, so a false negative would cost more than a stale read.
  *
  * Accepts either the wrapped `{ data: [...] }` the HTTP route returns or a bare
  * array, because the generated client and the raw route do not agree on that.
  */
-export function tokenFromCredentials(payload: unknown): string | null {
+export function tokenFromCredentials(payload: unknown, integrationIds: readonly string[]): string | null {
   const entries = isRecord(payload) && Array.isArray(payload.data) ? payload.data : payload
   if (!Array.isArray(entries)) return null
 
-  for (const id of AUTH_KEYS) {
+  for (const id of integrationIds) {
     for (const entry of entries) {
       if (!isRecord(entry) || entry.integrationID !== id) continue
       if (entry.active === false) continue
@@ -146,11 +134,11 @@ export function tokenFromCredentials(payload: unknown): string | null {
   return null
 }
 
-export async function readAuthToken(): Promise<string | null> {
+export async function readAuthToken(integrationIds: readonly string[]): Promise<string | null> {
   for (const path of authPaths()) {
     try {
       const parsed = JSON.parse(await readFile(path, "utf8")) as unknown
-      const token = tokenFromAuth(parsed)
+      const token = tokenFromAuth(parsed, integrationIds)
       if (token) return token
     } catch {
       // Missing or unreadable; try the next candidate.
@@ -159,16 +147,20 @@ export async function readAuthToken(): Promise<string | null> {
   return null
 }
 
-export function resolveTokenFromEnv(): string | null {
-  const value = process.env[TOKEN_ENV]?.trim()
-  return value ? value : null
+export function resolveTokenFromEnv(envNames: readonly string[]): string | null {
+  for (const name of envNames) {
+    const value = process.env[name]?.trim()
+    if (value) return value
+  }
+  return null
 }
 
 /** Loads the credential list the host's client exposes, e.g. `credential.list`. */
 export type CredentialLoader = () => Promise<unknown>
 
 /**
- * Environment override, then the host's credential store, then `auth.json`.
+ * Environment override, then the host's credential store, then `auth.json` when
+ * the provider still has a reason to read it.
  *
  * The loader is injected rather than imported so this file keeps no dependency
  * on OpenCode and stays testable on its own. A loader that is absent, or that
@@ -178,17 +170,17 @@ export type CredentialLoader = () => Promise<unknown>
  * Throws when the store read itself failed and nothing else resolved. That is
  * not the same as "no credential": the credential may exist and merely be
  * unreadable, and reporting that as a missing one sends the user to `/connect`
- * over a working login. A store that answers and holds no Go credential is not
- * an error, and returns null.
+ * over a working login. A store that answers and holds no matching credential
+ * is not an error, and returns null.
  */
-export async function resolveToken(loadCredentials?: CredentialLoader): Promise<string | null> {
-  const fromEnv = resolveTokenFromEnv()
+export async function resolveToken(spec: CredentialSpec, loadCredentials?: CredentialLoader): Promise<string | null> {
+  const fromEnv = resolveTokenFromEnv(spec.envNames)
   if (fromEnv) return fromEnv
 
   let storeFailure: unknown
   if (loadCredentials) {
     try {
-      const fromStore = tokenFromCredentials(await loadCredentials())
+      const fromStore = tokenFromCredentials(await loadCredentials(), spec.integrationIds)
       if (fromStore) return fromStore
     } catch (error) {
       // Held, not discarded: the file read below still has to run, because a
@@ -197,8 +189,10 @@ export async function resolveToken(loadCredentials?: CredentialLoader): Promise<
     }
   }
 
-  const fromFile = await readAuthToken()
-  if (fromFile) return fromFile
+  if (spec.readAuthFile) {
+    const fromFile = await readAuthToken(spec.integrationIds)
+    if (fromFile) return fromFile
+  }
 
   if (storeFailure !== undefined) throw storeFailure
   return null
@@ -210,115 +204,8 @@ export function redact(text: string, token: string | null): string {
   return text.replaceAll(token, "[redacted]").slice(0, 200)
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value)
-}
-
-function normalizeWindow(key: WindowKey, label: string, value: unknown): Window | string {
-  if (!isRecord(value)) return `${key} window is missing or malformed`
-  const { status, percent, resetsAt } = value
-  if (status !== "ok" && status !== "rate-limited") return `${key} status is not ok or rate-limited`
-  if (typeof percent !== "number" || !Number.isFinite(percent) || percent < 0 || percent > 100) {
-    return `${key} percent must be a number from 0 to 100`
-  }
-  if (typeof resetsAt !== "string" || Number.isNaN(Date.parse(resetsAt))) {
-    return `${key} resetsAt must be an ISO timestamp`
-  }
-  return {
-    key,
-    label,
-    // A rate-limited window is by definition fully consumed. Carried on the
-    // percentage rather than as a separate flag, because that is the only
-    // thing the bar renders. The API's own status is not surfaced separately.
-    percentUsed: status === "rate-limited" ? 100 : percent,
-    resetsAt: new Date(resetsAt).toISOString(),
-  }
-}
-
-export function normalizeUsage(body: unknown): UsageSnapshot {
-  if (!isRecord(body)) return emptySnapshot({ state: "error", fetchedAt: Date.now(), detail: "response was not an object" })
-  const usage = body.usage
-  if (!isRecord(usage)) return emptySnapshot({ state: "error", fetchedAt: Date.now(), detail: "response changed: no usage object" })
-
-  const windows: Window[] = []
-  for (const { key, label } of WINDOWS) {
-    const result = normalizeWindow(key, label, usage[key])
-    if (typeof result === "string") {
-      return emptySnapshot({ state: "error", fetchedAt: Date.now(), detail: `response changed: ${result}` })
-    }
-    windows.push(result)
-  }
-  return { state: "ok", windows, fetchedAt: Date.now(), detail: null }
-}
-
-/** 403 with this body means "no Go subscription", not "bad credential". */
-export function isNotSubscribed(status: number, body: unknown): boolean {
-  if (status !== 403 || !isRecord(body)) return false
-  const error = body.error
-  return body.type === "error" && isRecord(error) && error.type === "EntitlementError"
-}
-
-/**
- * The server's own explanation for a rejected credential, when it sends one.
- *
- * Worth surfacing rather than swallowing: `api_key_expired` is the common case,
- * and the generic sentence points at `/connect`, which cannot renew a key the
- * console issued. Redacted and truncated by the caller before it is displayed.
- */
-export function authErrorDetail(body: unknown): string | null {
-  if (!isRecord(body)) return null
-  const error = body.error
-  if (!isRecord(error)) return null
-  const message = error.message
-  return typeof message === "string" && message.trim() ? message.trim() : null
-}
-
-function isRetryableStatus(status: number): boolean {
-  return status === 408 || status === 425 || status === 429 || status >= 500
-}
-
-export async function fetchUsage(token: string, signal: AbortSignal): Promise<UsageSnapshot> {
-  let response: Response
-  try {
-    response = await fetch(USAGE_URL, {
-      method: "GET",
-      headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
-      // Refuse redirects so the bearer header can never reach another origin.
-      redirect: "error",
-      signal,
-    })
-  } catch {
-    if (signal.aborted) throw new Error("aborted")
-    return emptySnapshot({ state: "retryable", fetchedAt: Date.now(), detail: "network error" })
-  }
-
-  const text = await response.text().catch(() => "")
-  let body: unknown
-  try {
-    body = text ? JSON.parse(text) : undefined
-  } catch {
-    body = undefined
-  }
-
-  if (response.status === 401) {
-    const reason = authErrorDetail(body)
-    return emptySnapshot({
-      state: "unauthenticated",
-      fetchedAt: Date.now(),
-      detail: reason
-        ? redact(reason, token)
-        : "credential rejected. Run /connect in OpenCode and pick OpenCode Go",
-    })
-  }
-  if (isNotSubscribed(response.status, body)) {
-    return emptySnapshot({ state: "notSubscribed", fetchedAt: Date.now(), detail: "no Go subscription on this workspace" })
-  }
-  if (!response.ok) {
-    const state: UsageState = isRetryableStatus(response.status) ? "retryable" : "error"
-    return emptySnapshot({ state, fetchedAt: Date.now(), detail: `HTTP ${response.status}: ${redact(text, token)}` })
-  }
-
-  return normalizeUsage(body)
 }
 
 /**
@@ -362,8 +249,9 @@ const fit = (text: string) => text.padStart(COUNTDOWN_WIDTH)
  * columns, so a three-digit day would push the countdown to 8 and break the
  * invariant the sidebar row alignment depends on: a 100+ day reset rendered one
  * column wider, which is exactly the per-row rounding that misaligns the bar
- * and percentage. No Go window is anywhere near 99 days, so clamping here costs
- * nothing real and keeps the layout sound against an unvalidated response.
+ * and percentage. No quota window is anywhere near 99 days, so clamping here
+ * costs nothing real and keeps the layout sound against an unvalidated
+ * response.
  */
 const DAYS_MAX = 99
 

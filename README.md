@@ -1,9 +1,9 @@
 # agent-skills
 
 This repo holds a personal set of agent skills. It stores third-party skills
-as pointers in `skills-lock.json` (31 entries). Ten skills live here as files.
-Eight are custom (plus one maintainer-only under `.skills/`), one is derived from
-upstream, and one has no installable upstream.
+as pointers in `skills-lock.json` (31 entries). Nine skills live here as files.
+Seven are custom (plus one maintainer-only under `.skills/`), one is derived
+from upstream, and one has no installable upstream.
 
 Works with Claude Code, opencode, Codex, Cursor, Copilot, Gemini, and any
 client supported by the [Agent Skills CLI](https://github.com/vercel-labs/skills).
@@ -29,33 +29,29 @@ slash-command wrappers so explicit-only skills such as `arena` and skills that
 opt in with `metadata["opencode/slash"]` such as `fix-review` are visible in
 OpenCode's command interface without changing the skill files.
 
-See [INSTALL.md](INSTALL.md) for the full process, conventions merge, and
-maintainer-vs-consumer notes.
+See [INSTALL.md](INSTALL.md) for the full process and maintainer-vs-consumer
+notes.
 
 ## Layout
 
 ```
 agent-skills/
 ├── skills-lock.json          # 31 third-party skills: source + hash each (curated manifest)
-├── skills/                   # 10 local skills (committed files)
+├── skills/                   # 9 local skills (committed files)
 ├── .skills/                  # maintainer-only skills (committed, not published; 1)
-├── conventions/AGENTS.md     # always-on rules, merged per INSTALL.md
 ├── scripts/sync-skills.mjs   # global installer (interactive | --all)
 ├── scripts/sync-opencode-commands.mjs # optional OpenCode command wrappers
 ├── scripts/sync-tech-doc-zh-tw.mjs # regenerate tech-doc-zh-tw from its pin
 ├── scripts/skill-retro.mjs   # skill usage retro from OpenCode sessions
 ├── INSTALL.md                # install instructions
 └── packages/                 # agent-specific settings, consumed elsewhere
-    └── go-usage/             # OpenCode TUI plugin, installed from GitHub
+    └── quota/                # OpenCode TUI plugin, installed from GitHub
 ```
 
-## Two layers
+## Skills
 
-- **Skills** load on demand — their descriptions decide when. Third-party
-  ones resolve from the lock; local ones are committed files.
-- **Conventions** (`conventions/AGENTS.md`) are always-on defaults that
-  apply to every task. They only take effect once merged into client memory
-  (INSTALL.md step), which skills alone never do.
+Skills load on demand: their descriptions decide when. Third-party ones resolve
+from the lock; local ones are committed files.
 
 ## 📊 Skill retro
 
@@ -85,7 +81,6 @@ without being loaded. The database path can be overridden with `--db` or
 | `ready` | Clean, review, fix safe findings, and verify a change before merge. | custom |
 | `security-review` | Pre-merge vuln gate (secrets, injection, authz, XSS, CVEs). | custom |
 | `tech-doc-zh-tw` | Traditional Chinese (Taiwan) technical-writing rules; delegates Simplified conversion to `zh-tw-convert`. | derived from `Fenng/tech-doc-style-chinese`, MIT |
-| `web-first` | Check the web for prior art before building custom code. | custom |
 | `zh-tw-convert` | Convert Simplified Chinese docs and skills to Taiwan Traditional with OpenCC; preserves code, URLs, and identifiers. | custom; glossary adapted from the removed oil-ui zh-TW port |
 
 ### Skill dependencies
@@ -122,22 +117,23 @@ Skills are agent-agnostic. Plugins are not: there is no cross-client plugin
 discovery, so anything under `packages/` targets one client and says so in its
 path.
 
-**[`go-usage`](packages/go-usage/)**, an OpenCode TUI plugin showing OpenCode Go
-usage against the rolling 5-hour, weekly, and monthly windows. It reuses the
-credential OpenCode already holds from `/connect`, so there is no extra API key
-to manage.
+**[`quota`](packages/quota/)**, an OpenCode TUI plugin showing subscription
+quota for OpenCode Go and Command Code against the rolling 5-hour, weekly, and
+monthly windows. It reuses the credentials OpenCode already holds from
+`/connect`, so there is no extra API key to manage. Providers are toggled
+through plugin options.
 
 `opencode plugin add` cannot install a subdirectory of a larger repository, so
 this one is registered by path instead. See
-[its install notes](packages/go-usage/README.md#install) for the working steps
+[its install notes](packages/quota/README.md#install) for the working steps
 and the reason the obvious command fails.
 
 This repo is where it is developed and tracked, not where it is consumed. There
 is deliberately no plugin registration in the repo root config: a registration
-here and one in your global config would both declare the id `go-usage`, and the
+here and one in your global `cli.json` would both declare the id `quota`, and the
 second to load fails while the first keeps serving silently. Register the local
-path in your global config instead, so the checkout you are editing is the one
-that runs.
+path in your global `cli.json` instead, so the checkout you are editing is the
+one that runs.
 
 ## 🔒 Security audits
 
@@ -148,7 +144,7 @@ during install. Known flags and why they're accepted:
   renders local eval artifacts as HTML.
 - `fff` — flags the upstream `curl | bash` installer, now documented in its
   `INSTALLATION.md`; the skill leads with Homebrew / GitHub Releases instead.
-- `web-first`, `research`, `triage`, and similar — Snyk "medium" for reading
+- `research`, `triage`, and similar — Snyk "medium" for reading
   third-party web/repo content at runtime; inherent to what those skills do.
 
 ## License
